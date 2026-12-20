@@ -17,7 +17,7 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QConicalGradient,
     QPainter, QPalette, QPixmap, QRadialGradient,
     QTransform)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QHBoxLayout, QHeaderView,
-    QLineEdit, QListView, QListWidget, QListWidgetItem,
+    QLineEdit, QListView,
     QMainWindow, QMenuBar, QPushButton, QSizePolicy,
     QSplitter, QStatusBar, QToolButton, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -103,7 +103,7 @@ class Ui_GalleryApp(object):
 
         self.verticalLayout_3.addWidget(self.search_bar)
 
-        self.grid_widget = QListWidget(self.right_panel)
+        self.grid_widget = QListView(self.right_panel)
         self.grid_widget.setObjectName(u"grid_widget")
         self.grid_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid_widget.setDragDropMode(QAbstractItemView.DragDropMode.NoDragDrop)
@@ -111,9 +111,10 @@ class Ui_GalleryApp(object):
         self.grid_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.grid_widget.setIconSize(QSize(200, 200))
         self.grid_widget.setResizeMode(QListView.ResizeMode.Adjust)
+        self.grid_widget.setLayoutMode(QListView.LayoutMode.Batched)
+        self.grid_widget.setBatchSize(256)
         self.grid_widget.setSpacing(10)
         self.grid_widget.setViewMode(QListView.ViewMode.IconMode)
-        self.grid_widget.setSortingEnabled(False)
         self.grid_widget.setAcceptDrops(False)
         self.grid_widget.setDragEnabled(False)
 

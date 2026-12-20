@@ -2,10 +2,10 @@ onnxruntime-directml
 pip
 pyside6
 lancedb
-scipy
+scikit-learn
 darkdetect
 send2trash
-tokenizers
+tokenizers<1.0
 insightface
 nuitka
 onnx

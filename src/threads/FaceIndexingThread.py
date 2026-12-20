@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterable
 from threading import Lock
 import uuid
 from PIL import Image
@@ -13,11 +14,13 @@ class FaceIndexingThread(QThread):
     finished = Signal(int)
     error = Signal(str)
 
-    def __init__(self, db : VectorDatabase, detector : FaceAnalysis, onnx_lock : Lock, image_paths : list[str]):
+    def __init__(self, db: VectorDatabase, detector: FaceAnalysis, onnx_lock: Lock,
+                 image_paths: Iterable[str], image_count: int):
         super().__init__()
         self.db : VectorDatabase = db
         self.onnx_lock : Lock = onnx_lock
-        self.image_paths : list[str] = image_paths
+        self.image_paths = image_paths
+        self.image_count = image_count
         self.detection_size = (640, 640)
         self.detector : FaceAnalysis = detector
         self.stopped = False
@@ -30,23 +33,27 @@ class FaceIndexingThread(QThread):
             # Only process images not yet scanned for faces.
             existing = self.db.get_distinct(self.db.face_table, "image_path")
 
-            new_paths = [p for p in self.image_paths if str(p) not in existing]
-            total = len(new_paths)
-
-            if total == 0:
+            if self.image_count == 0:
                 self.finished.emit(0)
                 return
 
             faces_found = 0
+            scanned = 0
             batch = []
-            batch_size = 64
+            batch_size = 512
 
-            for i, path in enumerate(new_paths):
+            for path in self.image_paths:
                 if self.stopped:
                     return
-                self.progress.emit(i + 1, total)
+                scanned += 1
+                path = str(path)
+                if path in existing:
+                    if scanned % 256 == 0 or scanned == self.image_count:
+                        self.progress.emit(scanned, self.image_count)
+                    continue
+                existing.add(path)
                 try:
-                    with Image.open(str(path)) as img:
+                    with Image.open(path) as img:
                         original_width, original_height = img.size
                         img.draft("RGB", self.detection_size)
                         # InsightFace expects a BGR numpy array (OpenCV convention).
@@ -56,12 +63,14 @@ class FaceIndexingThread(QThread):
                             faces = self.detector.get(img_bgr)
                 except Exception as e:
                     print("Exception while loading and detecting faces: ", e)
+                    if scanned % 256 == 0 or scanned == self.image_count:
+                        self.progress.emit(scanned, self.image_count)
                     continue
                 if not faces:
                         # Mark image as scanned with no faces found
                         batch.append({
                             "face_id":     str(uuid.uuid4()),
-                            "image_path":  str(path),
+                            "image_path":  path,
                             "bbox":        json.dumps([]),
                             "person_name": "",
                             "cluster_id":  -2,
@@ -83,7 +92,7 @@ class FaceIndexingThread(QThread):
                             embedding = face.normed_embedding.tolist()
                         batch.append({
                             "face_id":     str(uuid.uuid4()),
-                            "image_path":  str(path),
+                            "image_path":  path,
                             "bbox":        json.dumps([x1, y1, x2, y2]),
                             "person_name": "",
                             "cluster_id":  -2,
@@ -92,11 +101,13 @@ class FaceIndexingThread(QThread):
                         faces_found += 1
 
                 if len(batch) >= batch_size:
-                    self.db.merge_to_table(self.db.face_table, "face_id", batch)
+                    self.db.face_table.add(batch)
                     batch = []
+                if scanned % 256 == 0 or scanned == self.image_count:
+                    self.progress.emit(scanned, self.image_count)
 
             if batch:
-                self.db.merge_to_table(self.db.face_table, "face_id", batch)
+                self.db.face_table.add(batch)
                 batch = []
 
             self.finished.emit(faces_found)

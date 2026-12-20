@@ -1,18 +1,16 @@
 # nuitka-project: --standalone
-# nuitka-project: --windows-console-mode=disable
-# nuitka-project: --windows-icon-from-ico=icon.png
 # nuitka-project: --enable-plugin=pyside6
-# nuitka-project: --include-package-data=onnxruntime
 # nuitka-project: --include-package-data=insightface
-# nuitka-project: --include-package=scipy._external.array_api_compat
 # nuitka-project: --noinclude-custom-mode=insightface:warning
 # nuitka-project: --deployment
 # nuitka-project: --output-dir=bin
 # nuitka-project: --output-filename=Lupa
 # nuitka-project: --product-name=Lupa
-# nuitka-project: --product-version=1.0
+# nuitka-project: --product-version=1.0.1
 # nuitka-project-if: sys.platform == "win32":
 #    nuitka-project: --msvc=latest
+#    nuitka-project: --windows-console-mode=disable
+#    nuitka-project: --windows-icon-from-ico=icon.png
 
 from PySide6.QtWidgets import QApplication, QSplashScreen
 from PySide6.QtCore import QSettings, Qt

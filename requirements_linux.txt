@@ -1,0 +1,11 @@
+onnxruntime-gpu
+pip
+pyside6
+lancedb
+scikit-learn
+darkdetect
+send2trash
+tokenizers<1.0
+insightface
+nuitka
+onnx

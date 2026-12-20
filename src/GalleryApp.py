@@ -1,16 +1,16 @@
 
-from dataclasses import dataclass
-from importlib.resources import path
 from threading import Lock
 from pathlib import Path
 
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QMainWindow, QMenu, QTreeWidgetItem,
-                               QListWidgetItem, QMessageBox, QFileDialog, QProgressBar)
-from PySide6.QtCore import QLibraryInfo, QLocale, QPoint, QSettings, QSize, QTranslator, Qt, QUrl, QTimer
+                               QMessageBox, QFileDialog, QProgressBar)
+from PySide6.QtCore import (QLibraryInfo, QLocale, QModelIndex, QPoint, QSettings, QSize,
+                            QTranslator, Qt, QUrl, QTimer)
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap, QImage, QDesktopServices, QShortcut
 from send2trash import send2trash
 
 from AppStyles import apply_palette, get_stylesheet, get_theme, themed_icon
+from GalleryListModel import GalleryListModel, ImageEntry
 from SettingsDialog import SettingsDialog
 from ui.ui_GalleryApp import Ui_GalleryApp
 from VectorDatabase import VectorDatabase
@@ -19,16 +19,11 @@ from threads.ScannerThread import ScannerThread
 from threads.ImageIndexingThread import IndexingThread
 from threads.FaceIndexingThread import FaceIndexingThread
 from threads.ModelLoaderThread import ModelLoaderThread
+from threads.DatabaseRemovalThread import DatabaseRemovalThread
 from threads.thumbnails import ThumbnailLoader, make_placeholder_icon
 
 import resources_rc
 
-@dataclass
-class ImageEntry:
-    path: str
-    name: str
-    icon: QIcon | None
-    folder: Path
 
 class GalleryApp(QMainWindow):
     def __init__(self, application : QApplication, settings : QSettings):
@@ -54,8 +49,12 @@ class GalleryApp(QMainWindow):
 
         self.image_database: list[ImageEntry] = []
         self.path_to_entry: dict[str, ImageEntry] = {}
-        self.grid_items: dict[str, QListWidgetItem] = {}
         self.placeholder_icon: QIcon = make_placeholder_icon()
+        self.gallery_model = GalleryListModel(self.placeholder_icon, self)
+        self.gallery_model.set_entries(self.image_database)
+        self.ui.grid_widget.setModel(self.gallery_model)
+        self.visible_thumbnail_rows: dict[str, int] = {}
+        self.visible_thumbnail_paths: set[str] = set()
 
         self.current_folder_filter = None
         self.current_person_filter = None
@@ -65,6 +64,8 @@ class GalleryApp(QMainWindow):
         self.indexing_thread : IndexingThread = None
         self.face_indexing_thread : FaceIndexingThread = None
         self.scanner_thread : ScannerThread = None
+        self.database_removal_thread: DatabaseRemovalThread = None
+        self.pending_database_removals: list[tuple[list[str], bool]] = []
         self.scan_done = False
         self.tree_items: dict[Path, QTreeWidgetItem] = {}
 
@@ -125,7 +126,7 @@ class GalleryApp(QMainWindow):
         self.ui.tree_widget.itemClicked.connect(self.on_tree_item_clicked)
         self.ui.search_bar.textChanged.connect(self.on_search_changed)
         self.ui.search_bar.setClearButtonEnabled(True)
-        self.ui.grid_widget.itemDoubleClicked.connect(self.open_file)
+        self.ui.grid_widget.doubleClicked.connect(self.open_file)
         self.ui.splitter.setSizes([300, 900])
 
         sb = self.ui.grid_widget.verticalScrollBar()
@@ -184,6 +185,8 @@ class GalleryApp(QMainWindow):
         self.visibility_timer.start()
 
     def closeEvent(self, event):
+        if self.database_removal_thread and self.database_removal_thread.isRunning():
+            self.database_removal_thread.wait()
         self.thumb_loader.stop()
         self.thumb_loader.wait(2000)
         super().closeEvent(event)
@@ -192,14 +195,15 @@ class GalleryApp(QMainWindow):
 
     def load_models(self):
         self.model_loader_thread = ModelLoaderThread()
-        self.model_loader_thread.finished.connect(self.on_model_loaded)
-        self.model_loader_thread.error.connect(self.on_model_error)
+        self.model_loader_thread.semantic_loaded.connect(self.on_model_loaded)
+        self.model_loader_thread.semantic_error.connect(self.on_model_error)
+        self.model_loader_thread.face_loaded.connect(self.on_face_detector_loaded)
+        self.model_loader_thread.face_error.connect(self.on_face_detector_error)
         self.model_loader_thread.start()
 
-    def on_model_loaded(self, model, tokenizer, detector): # (ort.InferenceSession, Tokenizer, FaceAnalysis) types skipped to avoid extra imports
+    def on_model_loaded(self, model, tokenizer):
         self.semantic_model_session = model
         self.tokenizer = tokenizer
-        self.face_detector = detector
         self.ui.search_bar.setEnabled(True)
         self.ui.search_bar.setPlaceholderText(
             self.tr("Describe what you're looking for (e.g. 'sunset over mountains')…")
@@ -207,7 +211,16 @@ class GalleryApp(QMainWindow):
         self.ui.status_bar.showMessage(self.tr("Semantic search model ready."))
         if self.image_database and self.scan_done:
             self.index_new_images()
+
+    def on_face_detector_loaded(self, detector):
+        self.face_detector = detector
+        if self.scan_done and self.image_database:
             self.index_faces()
+
+    def on_face_detector_error(self, message):
+        self.ui.status_bar.showMessage(
+            self.tr(f"Face detection unavailable: {message}")
+        )
 
     def on_model_error(self, msg):
         self.ui.search_bar.setEnabled(True)
@@ -281,8 +294,7 @@ class GalleryApp(QMainWindow):
         self.ui.status_bar.showMessage(self.tr("Scanning folder..."))
 
         self.scanner_thread = ScannerThread(root_path)
-        self.scanner_thread.folder_found.connect(self.on_folder_found)
-        self.scanner_thread.image_found.connect(self.on_image_found)
+        self.scanner_thread.items_found.connect(self.on_scan_items_found)
         self.scanner_thread.progress.connect(self.on_scan_progress)
         self.scanner_thread.done.connect(self.on_scan_done)
         self.scan_done = False
@@ -303,7 +315,6 @@ class GalleryApp(QMainWindow):
                             if not str(entry.path).startswith(root_str)]
         for p in paths_to_remove:
             self.path_to_entry.pop(p, None)
-            self.grid_items.pop(p, None)
 
         root_item = self.tree_items.get(root_path)
         if root_item:
@@ -328,8 +339,6 @@ class GalleryApp(QMainWindow):
             self.tr(f"Remove entries from the database too?\nImages will need to be re-encoded if you add the folder again"),
             QMessageBox.Yes | QMessageBox.No,
         )
-        if reply == QMessageBox.Yes:
-            self.db.remove_images(paths_to_remove)
 
         self.thumb_loader.evict(paths_to_remove)
 
@@ -337,6 +346,65 @@ class GalleryApp(QMainWindow):
             self.current_folder_filter = None
 
         self.refresh_grid()
+        self.queue_database_removal(paths_to_remove, reply == QMessageBox.Yes)
+
+    def queue_database_removal(self, paths: list[str], remove_from_database: bool):
+        job = (paths, remove_from_database)
+        if self.database_removal_thread and self.database_removal_thread.isRunning():
+            self.pending_database_removals.append(job)
+            self.ui.status_bar.showMessage(self.tr("Folder removal queued..."))
+            return
+        self.start_database_removal(job)
+
+    def start_database_removal(self, job: tuple[list[str], bool]):
+        paths, remove_from_database = job
+        workers = [self.indexing_thread, self.face_indexing_thread]
+        for worker in workers:
+            if worker and worker.isRunning():
+                worker.stop()
+
+        self.indexing_thread = None
+        self.face_indexing_thread = None
+        self.progress_bar.setVisible(False)
+        self.face_progress_bar.setVisible(False)
+        self.ui.status_bar.showMessage(
+            self.tr("Removing folder entries from the database...")
+            if remove_from_database else self.tr("Stopping indexing for the removed folder...")
+        )
+
+        thread = DatabaseRemovalThread(
+            self.db, paths if remove_from_database else [], workers
+        )
+        self.database_removal_thread = thread
+        thread.finished.connect(
+            lambda worker=thread: self.on_database_removal_finished(worker)
+        )
+        thread.start()
+
+    def on_database_removal_finished(self, worker: DatabaseRemovalThread):
+        if worker is not self.database_removal_thread:
+            return
+        self.database_removal_thread = None
+        if worker.error_message:
+            self.ui.status_bar.showMessage(
+                self.tr(f"Database removal failed: {worker.error_message}")
+            )
+            QMessageBox.warning(
+                self, self.tr("Database removal failed"),
+                self.tr(
+                    f"Some database entries may not have been removed: {worker.error_message}"
+                ),
+            )
+        else:
+            self.ui.status_bar.showMessage(self.tr("Folder removal complete."))
+        if self.pending_database_removals:
+            self.start_database_removal(self.pending_database_removals.pop(0))
+            return
+        self.refresh_people_tree()
+        if self.semantic_model_session and self.image_database:
+            self.index_new_images()
+        if self.face_detector and self.image_database:
+            self.index_faces()
 
     def on_folder_found(self, path: Path, parent_path: Path):
         parent_item = self.tree_items.get(parent_path)
@@ -346,26 +414,38 @@ class GalleryApp(QMainWindow):
         child.setData(0, Qt.UserRole, path)
         self.tree_items[path] = child
 
-    def on_image_found(self, path: Path, folder: Path):
-        path_str = str(path)
-        entry = ImageEntry(path=path, name=path.name, icon=None, folder=folder)
-        self.image_database.append(entry)
-        self.path_to_entry[path_str] = entry
+    def on_scan_items_found(self, items: list):
+        new_entries = []
+        visible_entries = []
+        for item_type, path, parent_path in items:
+            if item_type == "folder":
+                self.on_folder_found(path, parent_path)
+                continue
+            path_str = str(path)
+            entry = ImageEntry(path=path_str, name=path.name, icon=None)
+            self.path_to_entry[path_str] = entry
+            new_entries.append(entry)
+            if self.matches_filter(path):
+                visible_entries.append(entry)
 
-        if self.matches_filter(path):
-            item = QListWidgetItem(self.placeholder_icon, path.name)
-            item.setData(Qt.UserRole, path_str)
-            self.ui.grid_widget.addItem(item)
-            self.grid_items[path_str] = item
+        if self.gallery_model.entries is self.image_database:
+            self.gallery_model.append_entries(new_entries)
+        else:
+            self.image_database.extend(new_entries)
+            self.gallery_model.append_entries(visible_entries)
+        if visible_entries:
             self.visibility_timer.start()
 
     def on_scan_progress(self, count: int):
         self.ui.status_bar.showMessage(self.tr(f"Scanning... {count} image(s) found so far"))
 
-    def on_scan_done(self, count: int):
+    def on_scan_done(self, count: int, errors: int):
         self.scan_done = True
         self.scan_progress_bar.setVisible(False)
-        self.ui.status_bar.showMessage(self.tr(f"{count} image(s) found"))
+        message = self.tr(f"{count} image(s) found")
+        if errors:
+            message += self.tr(f" ({errors} file or folder access error(s))")
+        self.ui.status_bar.showMessage(message)
         self.request_visible_thumbnails()
         if self.semantic_model_session:
             self.index_new_images()
@@ -373,7 +453,7 @@ class GalleryApp(QMainWindow):
             self.ui.status_bar.showMessage(
                 self.tr(f"{count} image(s) found — semantic encoding will start once the model is ready.")
             )
-        if self.face_detector:
+        if self.face_detector and self.image_database:
             self.index_faces()
 
     def matches_filter(self, path: Path) -> bool:
@@ -388,102 +468,165 @@ class GalleryApp(QMainWindow):
     # ── Lazy thumbnail management ──────────────────────────────────────────────
 
     def visible_paths(self) -> list[str]:
-        """
-        O(k) scan: iterates items until it has passed the bottom of the
-        viewport, so performance scales with visible count, not total count.
-        In QListWidget icon-mode rows are laid out top-to-bottom; once an
-        item's top edge is below the viewport we can stop safely.
-        """
         widget = self.ui.grid_widget
         vp_rect = widget.viewport().rect()
         paths: list[str] = []
+        self.visible_thumbnail_rows.clear()
+        icon_size = widget.iconSize()
+        x_step = max(1, icon_size.width() // 2)
+        sample_y = {
+            vp_rect.top() + 1,
+            min(vp_rect.bottom(), vp_rect.top() + icon_size.height() // 2),
+            vp_rect.center().y(),
+        }
+        visible_indices = [
+            widget.indexAt(QPoint(x, y))
+            for y in sample_y
+            for x in range(vp_rect.left(), vp_rect.right() + 1, x_step)
+        ]
+        visible_rows = [index.row() for index in visible_indices if index.isValid()]
+        if not visible_rows:
+            return paths
+
+        first_row = min(visible_rows)
+        while first_row > 0:
+            previous_index = self.gallery_model.index(first_row - 1, 0)
+            if not widget.visualRect(previous_index).intersects(vp_rect):
+                break
+            first_row -= 1
+
         seen_visible = False
-        for i in range(widget.count()):
-            item = widget.item(i)
-            item_rect = widget.visualItemRect(item)
+        for row in range(first_row, self.gallery_model.rowCount()):
+            index = self.gallery_model.index(row, 0)
+            item_rect = widget.visualRect(index)
             if item_rect.intersects(vp_rect):
                 seen_visible = True
-                if path_str := item.data(Qt.UserRole):
+                if path_str := index.data(Qt.ItemDataRole.UserRole):
                     paths.append(path_str)
+                    self.visible_thumbnail_rows[path_str] = row
             elif seen_visible and item_rect.top() > vp_rect.bottom():
-                break   # every following row is also below the viewport
+                break
         return paths
 
     def request_visible_thumbnails(self):
         visible = self.visible_paths()
         visible_set = set(visible)
 
-        # Remove thumbnails for items that are no longer visible to free up memory
-        to_evict = []
-        for item in self.grid_items:
-            has_icon = self.path_to_entry.get(item, {}).icon is not None
-            if item not in visible_set and has_icon:
-                to_evict.append(item)
-                if entry := self.path_to_entry.get(item):
-                    entry.icon = None
-                if item := self.grid_items.get(item):
-                    item.setIcon(self.placeholder_icon)
+        to_evict = self.visible_thumbnail_paths - visible_set
+        for path_str in to_evict:
+            if entry := self.path_to_entry.get(path_str):
+                entry.icon = None
         if to_evict:
             self.thumb_loader.evict(to_evict)
 
+        self.visible_thumbnail_paths = visible_set
         if visible:
             self.thumb_loader.reprioritize(visible)
 
     def on_thumbnail_ready(self, path_str: str, img: QImage):
+        if path_str not in self.visible_thumbnail_paths:
+            return
         icon = QIcon(QPixmap.fromImage(img))
         if entry := self.path_to_entry.get(path_str):
             entry.icon = icon
-        if item := self.grid_items.get(path_str):
-            item.setIcon(icon)
+        row = self.visible_thumbnail_rows.get(path_str)
+        if row is not None:
+            self.gallery_model.notify_row_changed(row)
 
     # ── CLIP indexing ──────────────────────────────────────────────────────────
 
     def index_new_images(self):
+        if self.database_removal_thread and self.database_removal_thread.isRunning():
+            return
         if self.indexing_thread and self.indexing_thread.isRunning():
             return
-        all_paths = [entry.path for entry in self.image_database]
-        self.indexing_thread = IndexingThread(self.semantic_model_session, self.db, 
-                                              all_paths, self.onnx_lock, self.settings)
-        self.indexing_thread.progress.connect(self.on_index_progress)
-        self.indexing_thread.finished.connect(self.on_index_finished)
-        self.indexing_thread.error.connect(
-            lambda e: self.ui.status_bar.showMessage(self.tr(f"Indexing error: {e}"))
+        all_paths = (entry.path for entry in self.image_database)
+        thread = IndexingThread(self.semantic_model_session, self.db,
+                                all_paths, len(self.image_database),
+                                self.onnx_lock, self.settings)
+        self.indexing_thread = thread
+        thread.progress.connect(
+            lambda current, total, worker=thread:
+                self.on_index_progress(current, total, worker)
         )
-        self.indexing_thread.start()
+        thread.finished.connect(
+            lambda count, worker=thread: self.on_index_finished(count, worker)
+        )
+        thread.error.connect(
+            lambda message, worker=thread: self.on_index_error(message, worker)
+        )
+        thread.warning.connect(
+            lambda message, worker=thread: self.on_index_warning(message, worker)
+        )
+        self.progress_bar.setMaximum(len(self.image_database))
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
         self.ui.status_bar.showMessage(self.tr("Indexing new images with semantic encoder..."))
+        thread.start()
 
-    def on_index_progress(self, current, total):
+    def on_index_progress(self, current, total, worker):
+        if worker is not self.indexing_thread:
+            return
         self.progress_bar.setMaximum(total)
         self.progress_bar.setValue(current)
         # self.ui.status_bar.showMessage(self.tr(f"Indexing: {current} / {total} images…"))
 
-    def on_index_finished(self, count):
+    def on_index_finished(self, count, worker):
+        if worker is not self.indexing_thread:
+            return
         self.progress_bar.setVisible(False)
         self.ui.status_bar.showMessage(
             self.tr(f"Done! Encoded {count} new image(s).") if count else self.tr("All images already encoded.")
         )
 
+    def on_index_error(self, message, worker):
+        if worker is not self.indexing_thread:
+            return
+        self.progress_bar.setVisible(False)
+        self.ui.status_bar.showMessage(self.tr(f"Indexing error: {message}"))
+
+    def on_index_warning(self, message, worker):
+        if worker is not self.indexing_thread:
+            return
+        self.ui.status_bar.showMessage(self.tr(f"Indexing warning: {message}"))
+
     # ── Face indexing ──────────────────────────────────────────────────────────
 
     def index_faces(self):
+        if self.database_removal_thread and self.database_removal_thread.isRunning():
+            return
         if self.face_indexing_thread and self.face_indexing_thread.isRunning():
             return
-        all_paths = [entry.path for entry in self.image_database]
-        self.face_indexing_thread = FaceIndexingThread(self.db, self.face_detector, self.onnx_lock, all_paths)
-        self.face_indexing_thread.progress.connect(self.on_face_index_progress)
-        self.face_indexing_thread.finished.connect(self.on_face_index_finished)
-        self.face_indexing_thread.error.connect(self.on_face_index_error)
-        self.face_indexing_thread.start()
+        all_paths = (entry.path for entry in self.image_database)
+        thread = FaceIndexingThread(
+            self.db, self.face_detector, self.onnx_lock, all_paths,
+            len(self.image_database),
+        )
+        self.face_indexing_thread = thread
+        thread.progress.connect(
+            lambda current, total, worker=thread:
+                self.on_face_index_progress(current, total, worker)
+        )
+        thread.finished.connect(
+            lambda count, worker=thread: self.on_face_index_finished(count, worker)
+        )
+        thread.error.connect(
+            lambda message, worker=thread: self.on_face_index_error(message, worker)
+        )
+        self.face_progress_bar.setMaximum(len(self.image_database))
         self.face_progress_bar.setValue(0)
         self.face_progress_bar.setVisible(True)
+        thread.start()
 
-    def on_face_index_progress(self, current, total):
+    def on_face_index_progress(self, current, total, worker):
+        if worker is not self.face_indexing_thread:
+            return
         self.face_progress_bar.setMaximum(total)
         self.face_progress_bar.setValue(current)
 
-    def on_face_index_finished(self, count):
+    def on_face_index_finished(self, count, worker):
+        if worker is not self.face_indexing_thread:
+            return
         self.face_progress_bar.setVisible(False)
         self.ui.status_bar.showMessage(
             self.tr(f"Face detection complete — {count} new face(s) found." if count
@@ -491,7 +634,9 @@ class GalleryApp(QMainWindow):
         )
         self.refresh_people_tree()
 
-    def on_face_index_error(self, msg):
+    def on_face_index_error(self, msg, worker):
+        if worker is not self.face_indexing_thread:
+            return
         self.face_progress_bar.setVisible(False)
         self.ui.status_bar.showMessage(self.tr(f"Face detection unavailable: {msg}"))
 
@@ -505,7 +650,7 @@ class GalleryApp(QMainWindow):
                 break
 
         names: set[str] = set()
-        arrow = self.db.face_table.to_arrow()
+        arrow = self.db.face_table.search().select(["person_name"]).to_arrow()
         if arrow.num_rows > 0:
             names = {name.as_py() for name in arrow.column("person_name") if name.as_py()}
 
@@ -559,8 +704,7 @@ class GalleryApp(QMainWindow):
 
     def trigger_search(self):
         query = self.active_query
-        self.ui.grid_widget.clear()
-        self.grid_items.clear()
+        self.gallery_model.set_entries([])
 
         if not query or not self.semantic_model_session:
             self.filtered_display(query)
@@ -585,6 +729,7 @@ class GalleryApp(QMainWindow):
         if query != self.active_query:
             return   # user has already typed something else; discard
 
+        visible_entries = []
         for res in results:
             path_str = res["path"]
             entry = self.path_to_entry.get(path_str)
@@ -594,12 +739,10 @@ class GalleryApp(QMainWindow):
                     str(self.current_folder_filter)):
                 continue
 
-            self.add_grid_item(
-                path_str, entry.name, entry.icon,
-                tooltip="",
-            )
+            visible_entries.append(entry)
 
-        count = self.ui.grid_widget.count()
+        self.gallery_model.set_entries(visible_entries)
+        count = self.gallery_model.rowCount()
         self.ui.status_bar.showMessage(self.tr(f'{count} result(s) for "{query}"'))
         self.request_visible_thumbnails()
         self.visibility_timer.start()
@@ -621,23 +764,11 @@ class GalleryApp(QMainWindow):
         search).  Search-bar queries go through on_search_changed → debounce
         → trigger_search → SearchThread instead.
         """
-        self.ui.grid_widget.clear()
-        self.grid_items.clear()
         self.filtered_display(self.ui.search_bar.text().strip())
         self.request_visible_thumbnails()
         self.visibility_timer.start()
 
     # ── Display helpers ────────────────────────────────────────────────────────
-
-    def add_grid_item(self, path_str: str, name: str,
-                       icon: QIcon | None, tooltip: str = "") -> QListWidgetItem:
-        item = QListWidgetItem(icon or self.placeholder_icon, name)
-        item.setData(Qt.UserRole, path_str)
-        if tooltip:
-            item.setToolTip(tooltip)
-        self.ui.grid_widget.addItem(item)
-        self.grid_items[path_str] = item
-        return item
 
     def paths_for_person(self, name: str) -> set[str]:
         if name == "__all_named__":
@@ -650,6 +781,10 @@ class GalleryApp(QMainWindow):
             if self.current_person_filter else None
         )
         query_lower = query.lower()
+        if not self.current_folder_filter and person_paths is None and not query_lower:
+            self.gallery_model.set_entries(self.image_database)
+            return
+        visible_entries = []
         for data in self.image_database:
             path_str = str(data.path)
             if self.current_folder_filter and not path_str.startswith(
@@ -659,55 +794,65 @@ class GalleryApp(QMainWindow):
                 continue
             if query_lower and query_lower not in data.name.lower():
                 continue
-            self.add_grid_item(path_str, data.name, data.icon)
+            visible_entries.append(data)
+        self.gallery_model.set_entries(visible_entries)
 
-    def open_file(self, item: QListWidgetItem):
-        QDesktopServices.openUrl(QUrl.fromLocalFile(item.data(Qt.UserRole)))
+    def open_file(self, index: QModelIndex):
+        path = index.data(Qt.ItemDataRole.UserRole)
+        if path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
     
     def open_source_folder(self, items, column=0):
         if not items:
             return
         first_item = items[0]
-        if isinstance(first_item, QListWidgetItem):
-            path = first_item.data(Qt.UserRole)
+        if isinstance(first_item, QModelIndex):
+            path = first_item.data(Qt.ItemDataRole.UserRole)
         else:
             path = first_item.data(column, Qt.UserRole)
         if path:
             QDesktopServices.openUrl(QUrl.fromLocalFile(Path(path).parent.absolute()))
 
     def remove_selected_items(self):
-        items = self.ui.grid_widget.selectedItems()
-        if not items:
+        indexes = self.ui.grid_widget.selectionModel().selectedIndexes()
+        if not indexes:
             return
         reply = QMessageBox.question(
             self, self.tr("Confirm"),
-            self.tr(f"Remove {len(items)} selected picture(s) from disk? They will be sent to the recycle bin"),
+            self.tr(f"Remove {len(indexes)} selected picture(s) from disk? They will be sent to the recycle bin"),
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
-        paths_to_remove = []
-        for item in items:
-            path = item.data(Qt.UserRole)
-            paths_to_remove.append(path)
-            self.image_database = [entry for entry in self.image_database if str(entry.path) != path]
+        paths_to_remove = [
+            index.data(Qt.ItemDataRole.UserRole) for index in indexes
+        ]
+        removed = set(paths_to_remove)
+        self.image_database = [
+            entry for entry in self.image_database if str(entry.path) not in removed
+        ]
+        for path in paths_to_remove:
             self.path_to_entry.pop(path, None)
-            self.grid_items.pop(path, None)
-
-        for item in items: # remove from UI after collecting paths to avoid modifying the list while iterating
-            self.ui.grid_widget.takeItem(self.ui.grid_widget.row(item))
+        self.gallery_model.set_entries([
+            entry for entry in self.gallery_model.entries
+            if str(entry.path) not in removed
+        ])
 
         send2trash(paths_to_remove)
         self.thumb_loader.evict(paths_to_remove)
         self.db.remove_images(paths_to_remove) # also remove from vector database
+        self.request_visible_thumbnails()
 
     def show_context_menu(self, point : QPoint):
         menu = QMenu(parent=self)
 
         open_source_action = QAction(self.tr("Open Source Folder"), parent=menu)
-        open_source_action.triggered.connect(lambda: self.open_source_folder(self.ui.grid_widget.selectedItems()))
+        selected = self.ui.grid_widget.selectionModel().selectedIndexes()
+        open_source_action.triggered.connect(
+            lambda: self.open_source_folder(self.ui.grid_widget.selectionModel().selectedIndexes())
+        )
         open_source_action.setIcon(self.open_source_icon)
-        if len(self.ui.grid_widget.selectedItems()) == 1:
+        if len(selected) == 1:
             menu.addAction(open_source_action)
 
         remove_action = QAction(self.tr("Remove"), parent=menu)
@@ -774,6 +919,7 @@ class GalleryApp(QMainWindow):
 
     def restart_indexing_threads(self):
         self.stop_indexing_threads()
-        self.index_faces()
         self.index_new_images()
+        if self.face_detector:
+            self.index_faces()
         self.refresh_people_tree()

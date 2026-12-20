@@ -24,6 +24,8 @@ class FaceTable(LanceModel):
 
 
 class VectorDatabase:
+    DELETE_BATCH_SIZE = 5000
+
     def __init__(self):
         self.db : lancedb.DBConnection = lancedb.connect("./.lancedb")
         try:
@@ -87,7 +89,8 @@ class VectorDatabase:
         return clusters
     
     def get_distinct(self, table : lancedb.table, field : str):
-        return table.search().select([field]).to_arrow().column(field).unique().tolist()
+        values = table.search().select([field]).to_arrow().column(field).unique()
+        return {value.as_py() for value in values}
     
     def get_faces_from_ids(self, face_ids : list[str]):
         query = f"face_id = '{list(face_ids)[0]}'" if len(face_ids) == 1 else f"face_id in {tuple(face_ids)}"
@@ -144,6 +147,9 @@ class VectorDatabase:
             .execute(updates)
     
     def remove_images(self, paths: list[str]):
-        paths_query = ",".join(f"'{p}'" for p in paths)
-        self.table.delete(where=f"path IN ({paths_query})")
-        self.face_table.delete(where=f"image_path IN ({paths_query})")
+        for start in range(0, len(paths), self.DELETE_BATCH_SIZE):
+            batch = paths[start:start + self.DELETE_BATCH_SIZE]
+            escaped_paths = [path.replace("'", "''") for path in batch]
+            paths_query = ",".join(f"'{path}'" for path in escaped_paths)
+            self.table.delete(where=f"path IN ({paths_query})")
+            self.face_table.delete(where=f"image_path IN ({paths_query})")
