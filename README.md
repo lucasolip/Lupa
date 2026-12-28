@@ -23,9 +23,9 @@ Lupa is a free image gallery for Windows and Linux with a focus on natural langu
 ## Downloads
 
 You can download and install the program directly from the links below:
-- [Windows x64 Installer (.exe)](https://github.com/lucasolip/Lupa/releases/download/v1.0.0/Lupa_Windows_x64_Setup.exe)
-- [Windows x64 Portable (.zip)](https://github.com/lucasolip/Lupa/releases/download/v1.0.0/Lupa_Windows_x64_Portable.zip)
-- [Linux x64 Portable (.zip)](https://github.com/lucasolip/Lupa/releases/download/v1.0.0/Lupa_Linux_x64_Portable.tar.gz)
+- [Windows x64 Installer (.exe)](https://github.com/lucasolip/Lupa/releases/download/v1.0.1/Lupa_v1.0.1_Windows_x64_Setup.exe)
+- [Windows x64 Portable (.zip)](https://github.com/lucasolip/Lupa/releases/download/v1.0.1/Lupa_v1.0.1_Windows_x64_Portable.zip)
+- [Linux x64 Portable (.tar.xz)](https://github.com/lucasolip/Lupa/releases/download/v1.0.1/Lupa_v1.0.1_Linux_x64_Portable.tar.xz)
 
 You can also visit the [Releases page](https://github.com/lucasolip/Lupa/releases/latest) or [build it from source](#building-from-source).
 
